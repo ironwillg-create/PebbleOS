@@ -592,6 +592,7 @@ enum SettingsDisplayItem {
   SettingsDisplayOrientation,
 #endif
   SettingsDisplayTextSize,
+  SettingsDisplayLauncher,
   SettingsDisplayLanguage,
 #ifdef CONFIG_APP_SCALING
   SettingsDisplayLegacyAppMode,
@@ -655,6 +656,9 @@ static void prv_display_select_click_cb(SettingsCallbacks *context, uint16_t row
     case SettingsDisplayTextSize:
       prv_text_size_menu_push((SettingsDisplayData *)context);
       break;
+    case SettingsDisplayLauncher:
+      shell_prefs_set_launcher_grid_enable(!shell_prefs_get_launcher_grid_enable());
+      break;
     case SettingsDisplayLanguage:
       prv_language_menu_push((SettingsDisplayData *)context);
       break;
@@ -708,6 +712,12 @@ static void prv_display_draw_row_cb(SettingsCallbacks *context, GContext *ctx,
       subtitle = (index < SettingsContentSizeCount) ? s_text_size_names[index] : "";
       break;
     }
+    case SettingsDisplayLauncher:
+      /// String within Settings->Display for how the launcher lays out apps
+      title = pbl_i18n_noop("Launcher");
+      subtitle =
+          shell_prefs_get_launcher_grid_enable() ? pbl_i18n_noop("Grid") : pbl_i18n_noop("List");
+      break;
     case SettingsDisplayLanguage:
       title = pbl_i18n_noop("Language");
       subtitle = pbl_i18n_get_lang_name();

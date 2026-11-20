@@ -9,6 +9,7 @@
 #include "app_glance_music.h"
 #include "app_glance_notifications.h"
 #include "app_glance_settings.h"
+#include "app_glance_structured.h"
 #include "app_glance_watchfaces.h"
 #include "app_glance_weather.h"
 #include "app_glance_workout.h"
@@ -379,6 +380,63 @@ void launcher_app_glance_service_draw_glance_for_app_node(LauncherAppGlanceServi
   launcher_app_glance_draw(ctx, frame, glance, is_highlighted);
 
   // If we didn't use the glance cache, destroy the glance now
+  if (!use_glance_cache) {
+    launcher_app_glance_destroy(glance);
+  }
+}
+
+void launcher_app_glance_service_draw_subtitle_for_app_node(LauncherAppGlanceService *service,
+                                                            GContext *ctx, const GRect *box,
+                                                            AppMenuNode *node, bool render,
+                                                            GSize *size_out) {
+  if (size_out) {
+    *size_out = GSizeZero;
+  }
+  if (!service || !ctx || !box || !node) {
+    return;
+  }
+  const bool use_glance_cache = prv_should_use_glance_cache_for_app_with_uuid(&node->uuid);
+  LauncherAppGlance *glance = use_glance_cache
+                                  ? prv_fetch_from_cache_or_load_glance_for_node(node, service)
+                                  : prv_load_glance_for_node(node, service);
+  if (!glance) {
+    return;
+  }
+
+  // Every launcher glance is a structured glance (see the factories above)
+  LauncherAppGlanceStructured *structured_glance = (LauncherAppGlanceStructured *)glance;
+  GTextNode *subtitle_node = nullptr;
+  if (structured_glance->impl && structured_glance->impl->create_subtitle_node) {
+    // Not highlighted, so the text takes the theme's foreground color
+    glance->is_highlighted = false;
+    subtitle_node = structured_glance->impl->create_subtitle_node(structured_glance);
+  }
+  if (subtitle_node) {
+    // Center the line: a plain text line aligns itself, a composite one (Settings' percentage
+    // plus battery icon) is a horizontal container that aligns its children
+    switch (subtitle_node->type) {
+      case GTextNodeType_Text:
+      case GTextNodeType_TextDynamic:
+        ((GTextNodeText *)subtitle_node)->alignment = GTextAlignmentCenter;
+        break;
+      case GTextNodeType_Horizontal:
+        ((GTextNodeHorizontal *)subtitle_node)->horizontal_alignment = GTextAlignmentCenter;
+        break;
+      default:
+        break;
+    }
+    GSize size = GSizeZero;
+    if (render) {
+      graphics_text_node_draw(subtitle_node, ctx, box, nullptr, &size);
+    } else {
+      graphics_text_node_get_size(subtitle_node, ctx, box, nullptr, &size);
+    }
+    if (size_out) {
+      *size_out = size;
+    }
+    graphics_text_node_destroy(subtitle_node);
+  }
+
   if (!use_glance_cache) {
     launcher_app_glance_destroy(glance);
   }

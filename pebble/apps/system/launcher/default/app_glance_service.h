@@ -70,6 +70,15 @@ void launcher_app_glance_service_draw_glance_for_app_node(LauncherAppGlanceServi
 
 //! Rewind any glance being played by the provided launcher app glance service.
 //! @param service The service for which to rewind any playing glance
+//! Draw, or only measure, the subtitle (second line) of the app's glance, centered in  box.
+//! Used by the grid launcher, which shows one app's subtitle at a time rather than a whole row.
+//! @param render false to only measure;  size_out is then the size the subtitle would take
+//! @param size_out Optional; receives the subtitle's size, zero when the glance has no subtitle
+void launcher_app_glance_service_draw_subtitle_for_app_node(LauncherAppGlanceService *service,
+                                                            GContext *ctx, const GRect *box,
+                                                            AppMenuNode *node, bool render,
+                                                            GSize *size_out);
+
 void launcher_app_glance_service_rewind_current_glance(LauncherAppGlanceService *service);
 
 //! Pause any glance being played by the provided launcher app glance service.

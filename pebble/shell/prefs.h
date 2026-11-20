@@ -298,6 +298,10 @@ void shell_prefs_set_theme_highlight_color(GColor color);
 bool shell_prefs_get_menu_scroll_wrap_around_enable(void);
 void shell_prefs_set_menu_scroll_wrap_around_enable(bool enable);
 
+//! Whether the launcher shows apps as a paged icon grid instead of a list
+bool shell_prefs_get_launcher_grid_enable(void);
+void shell_prefs_set_launcher_grid_enable(bool enable);
+
 typedef enum MenuScrollVibeBehavior {
   MenuScrollNoVibe,
   MenuScrollVibeOnWrapAround,

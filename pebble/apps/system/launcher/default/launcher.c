@@ -3,6 +3,7 @@
 
 #include "launcher.h"
 
+#include "grid_layer.h"
 #include "menu_layer.h"
 
 #include <pbl/kernel/compiler.h>
@@ -21,6 +22,9 @@
 typedef struct LauncherAppWindowData {
   Window window;
   LauncherMenuLayer launcher_menu_layer;
+  LauncherGridLayer launcher_grid_layer;
+  //! Grid or list, read once when the window loads
+  bool use_grid;
   AppMenuDataSource app_menu_data_source;
   EventServiceInfo pref_change_event_info;
 } LauncherAppWindowData;
@@ -29,6 +33,7 @@ typedef struct LauncherAppPersistedData {
   bool valid;
   uint64_t leave_time;
   LauncherMenuLayerSelectionState selection_state;
+  uint16_t grid_selected_index;
   LauncherDrawState draw_state;
 } LauncherAppPersistedData;
 
@@ -39,6 +44,13 @@ static LauncherAppPersistedData s_launcher_app_persisted_data;
 
 static void prv_did_focus(bool in_focus) {
   LauncherAppWindowData *data = app_state_get_user_data();
+  if (data->use_grid) {
+    // Redraw once the compositor's transition has finished, or its last frame stays on screen
+    if (in_focus) {
+      layer_mark_dirty(launcher_grid_layer_get_layer(&data->launcher_grid_layer));
+    }
+    return;
+  }
   if (in_focus) {
     launcher_menu_layer_set_selection_animations_enabled(&data->launcher_menu_layer, true);
   }
@@ -46,6 +58,9 @@ static void prv_did_focus(bool in_focus) {
 
 static void prv_will_focus(bool in_focus) {
   LauncherAppWindowData *data = app_state_get_user_data();
+  if (data->use_grid) {
+    return;
+  }
   if (!in_focus) {
     launcher_menu_layer_set_selection_animations_enabled(&data->launcher_menu_layer, false);
   }
@@ -53,6 +68,9 @@ static void prv_will_focus(bool in_focus) {
 
 static void prv_pref_change_handler([[maybe_unused]] PebbleEvent *event, void *context) {
   LauncherAppWindowData *data = context;
+  if (data->use_grid) {
+    return;
+  }
   launcher_menu_layer_update_content_size(&data->launcher_menu_layer);
 }
 
@@ -67,6 +85,10 @@ static bool prv_app_filter_callback([[maybe_unused]] AppMenuDataSource *source,
 
 static void prv_data_changed(void *context) {
   LauncherAppWindowData *data = context;
+  if (data->use_grid) {
+    launcher_grid_layer_reload_data(&data->launcher_grid_layer);
+    return;
+  }
   launcher_menu_layer_reload_data(&data->launcher_menu_layer);
 }
 
@@ -100,15 +122,27 @@ static void prv_window_load(Window *window) {
                             },
                             data);
 
-  LauncherMenuLayer *launcher_menu_layer = &data->launcher_menu_layer;
-  launcher_menu_layer_init(launcher_menu_layer, data_source);
-  launcher_menu_layer_set_click_config_onto_window(launcher_menu_layer, window);
-  layer_add_child(window_root_layer, launcher_menu_layer_get_layer(launcher_menu_layer));
+  data->use_grid = shell_prefs_get_launcher_grid_enable();
+  if (data->use_grid) {
+    LauncherGridLayer *grid = &data->launcher_grid_layer;
+    launcher_grid_layer_init(grid, data_source);
+    launcher_grid_layer_attach_to_window(grid, window);
+    layer_add_child(window_root_layer, launcher_grid_layer_get_layer(grid));
+    if (s_launcher_app_persisted_data.valid) {
+      launcher_grid_layer_set_selected_index(grid,
+                                             s_launcher_app_persisted_data.grid_selected_index);
+    }
+  } else {
+    LauncherMenuLayer *launcher_menu_layer = &data->launcher_menu_layer;
+    launcher_menu_layer_init(launcher_menu_layer, data_source);
+    launcher_menu_layer_set_click_config_onto_window(launcher_menu_layer, window);
+    layer_add_child(window_root_layer, launcher_menu_layer_get_layer(launcher_menu_layer));
 
-  // If we have a saved launcher selection state, restore it
-  if (s_launcher_app_persisted_data.valid) {
-    launcher_menu_layer_set_selection_state(launcher_menu_layer,
-                                            &s_launcher_app_persisted_data.selection_state);
+    // If we have a saved launcher selection state, restore it
+    if (s_launcher_app_persisted_data.valid) {
+      launcher_menu_layer_set_selection_state(launcher_menu_layer,
+                                              &s_launcher_app_persisted_data.selection_state);
+    }
   }
 
   app_focus_service_subscribe_handlers((AppFocusHandlers){
@@ -128,23 +162,43 @@ static void prv_window_unload(Window *window) {
   LauncherAppWindowData *data = window_get_user_data(window);
 
   // Capture the vertical range of the selection rectangle for compositor transition animations
-  GRangeVertical launcher_selection_vertical_range;
-  launcher_menu_layer_get_selection_vertical_range(&data->launcher_menu_layer,
-                                                   &launcher_selection_vertical_range);
+  GRangeVertical launcher_selection_vertical_range = {};
+  if (data->use_grid) {
+    launcher_grid_layer_get_selection_vertical_range(&data->launcher_grid_layer,
+                                                     &launcher_selection_vertical_range);
+  } else {
+    launcher_menu_layer_get_selection_vertical_range(&data->launcher_menu_layer,
+                                                     &launcher_selection_vertical_range);
+  }
 
-  // Save the current state of the launcher so we can know its draw state and restore it later
+  // Save the current state of the launcher so we can know its draw state and restore it later.
+  // Each layout keeps its own position, so switching between them returns to where each one was.
+  const LauncherAppPersistedData previous = s_launcher_app_persisted_data;
   s_launcher_app_persisted_data = (LauncherAppPersistedData){
     .valid = true,
     .leave_time = pbl_uptime_ticks(),
     .draw_state.selection_vertical_range = launcher_selection_vertical_range,
     .draw_state.selection_background_color = shell_prefs_get_theme_highlight_color(),
   };
-  launcher_menu_layer_get_selection_state(&data->launcher_menu_layer,
-                                          &s_launcher_app_persisted_data.selection_state);
+  if (previous.valid) {
+    s_launcher_app_persisted_data.selection_state = previous.selection_state;
+    s_launcher_app_persisted_data.grid_selected_index = previous.grid_selected_index;
+  }
+  if (data->use_grid) {
+    s_launcher_app_persisted_data.grid_selected_index =
+        launcher_grid_layer_get_selected_index(&data->launcher_grid_layer);
+  } else {
+    launcher_menu_layer_get_selection_state(&data->launcher_menu_layer,
+                                            &s_launcher_app_persisted_data.selection_state);
+  }
 
   event_service_client_unsubscribe(&data->pref_change_event_info);
   app_focus_service_unsubscribe();
-  launcher_menu_layer_deinit(&data->launcher_menu_layer);
+  if (data->use_grid) {
+    launcher_grid_layer_deinit(&data->launcher_grid_layer);
+  } else {
+    launcher_menu_layer_deinit(&data->launcher_menu_layer);
+  }
   app_menu_data_source_deinit(&data->app_menu_data_source);
 }
 
