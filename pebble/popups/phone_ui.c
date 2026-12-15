@@ -19,17 +19,12 @@
 #include <pbl/logging/logging.h>
 #include <pbl/util/math.h>
 #include <pbl/util/size.h>
-#include <pbl/util/trig.h>
 #include <pbl/util/units.h>
+#include <pbl/util/uuid.h>
 
 #include <applib/fonts/fonts.h>
 #include <applib/ui/action_bar_layer.h>
 #include <applib/ui/action_bar_layer_private.h>
-#include <applib/ui/kino/kino_layer.h>
-#include <applib/ui/kino/kino_reel/morph_square.h>
-#include <applib/ui/kino/kino_reel/transform.h>
-#include <applib/ui/kino/kino_reel/unfold.h>
-#include <applib/ui/kino/kino_reel_pdci.h>
 #include <applib/ui/ui.h>
 #include <applib/ui/window_private.h>
 #include <applib/ui/window_stack.h>
@@ -45,12 +40,18 @@
 #include <pebble/services/phone_call.h>
 #include <pebble/services/timeline/timeline.h>
 #include <pebble/services/timeline/timeline_actions.h>
-#include <pebble/services/timeline/timeline_resources.h>
 #include <pebble/services/vibes/vibe_client.h>
 #include <pebble/services/vibes/vibe_score.h>
 #include <popups/notifications/notifications_presented_list.h>
+#include <process_management/app_install_manager.h>
+#include <process_management/app_manager.h>
 #include <resource/resource_ids.auto.h>
-#include <shell/system_theme.h>
+
+// The call screen: one page that says who is calling and what the call is doing, with the
+// actions on the action bar. Top to bottom: the caller (biggest, wrapped in full), the company,
+// the state with the call's time, and a status line pinned to the bottom for hints and
+// questions. Nothing is cut with an ellipsis: when the text does not fit, the fonts step down
+// first. Holding SELECT opens the RTS Console app, which has the call's audio controls.
 
 #define DECLINE_DELAY_MS       2000
 #define SMS_REPLY_DELAY_MS     1200
@@ -63,43 +64,28 @@
 // ~60s). Past it, assume we missed the call-ended event and stop vibing.
 #define MAX_RING_DURATION_S 90
 
-#define NAME_BUFFER_LENGTH        64
-#define CALL_STATUS_BUFFER_LENGTH 32
+// The screen appears on its own, often while a thumb is already on a button. For this long
+// after it does, DOWN asks before it declines or hangs up.
+#define GUARD_MS       2500
+#define CONFIRM_MS     3000
+#define HINT_MS        4000
+#define NOTE_MS        3000
+#define LONG_PRESS_MS  500
+#define STATUS_HEIGHT  28
+#define TEXT_GAP       2
+#define TEXT_MARGIN    PBL_IF_RECT_ELSE(5, 4)
+#define TEXT_ALIGNMENT PBL_IF_RECT_ELSE(GTextAlignmentLeft, GTextAlignmentCenter)
 
-#define DEFAULT_COLOR PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite)
-#define ACCEPT_COLOR  PBL_IF_COLOR_ELSE(GColorIslamicGreen, GColorWhite)
-#define DECLINE_COLOR PBL_IF_COLOR_ELSE(GColorRed, GColorWhite)
+// A name and a company, whole.
+#define NAME_BUFFER_LENGTH  128
+#define NOTE_BUFFER_LENGTH  40
+#define STATE_BUFFER_LENGTH 32
 
-#define TEXT_MARGIN_WIDTH PBL_IF_RECT_ELSE(5, 10)
-#define RIGHTSIDE_PADDING 18
-#define TEXT_RIGHTSIDE_PADDING \
-  PBL_IF_RECT_ELSE(ACTION_BAR_WIDTH, ACTION_BAR_WIDTH + RIGHTSIDE_PADDING - TEXT_MARGIN_WIDTH)
-#define ICON_WIDTH 80
-// Center icon horizontally in content area (display width minus action bar).
-// Round layouts center it at runtime instead, as the action bar side can change.
-#define ICON_POSITION_X \
-  PBL_IF_RECT_ELSE(((PBL_DISPLAY_WIDTH - ACTION_BAR_WIDTH - ICON_WIDTH) / 2), 0)
+// The RTS Console watchapp, which shows the call with its audio controls.
+#define RTS_CONSOLE_UUID                                                                       \
+  UuidMake(0x19, 0xa1, 0x2f, 0x56, 0x2a, 0x20, 0x49, 0x17, 0x9b, 0xbd, 0xa8, 0x63, 0x8f, 0x01, \
+           0x18, 0x09)
 
-static const int16_t DOT_SIZE = 8;
-static const uint32_t UNFOLD_DURATION = 300;
-static const int16_t UNFOLD_EXPAND = 8;
-
-static const uint32_t ANIMATION_FRAME_MS = 36;
-
-static const uint32_t SQUARE_ANIMATION_FRAMES = 10;
-static const uint32_t BOUNCEBACK_ANIMATION_FRAMES = 2;
-static const uint32_t COLOUR_ANIMATION_FRAMES = 4;
-static const uint32_t DURATION_APPEAR_ANIMATION_FRAMES = 4;
-static const uint32_t ACTION_BAR_DISAPPEAR_ANIMATION_FRAMES = 2;
-
-static const int16_t BOUNCEBACK_DISTANCE = 6;
-static const int16_t DURATION_ANIMATION_START_OFFSET = 30;
-
-static const int16_t SINGLE_LINE_BOUND_OFFSET = 5;
-static const int16_t SINGLE_LINE_BOUND_HEIGHT = 30;
-static const int16_t DOUBLE_LINE_BOUND_OFFSET = 0;
-
-//! Enumeration for the various action bar items in the phone ui
 typedef enum {
   PhoneCallActions_None = 0,
   PhoneCallActions_Decline = 1 << 0,
@@ -107,44 +93,27 @@ typedef enum {
   PhoneCallActions_Reply = 1 << 2,
 } PhoneCallActions;
 
-typedef struct {
-  TimelineResourceSize icon_size;
-  GPoint icon_pos;
-  int16_t caller_id_pos_y;
-  int16_t caller_id_height;
-  int16_t status_pos_y;
-  int16_t status_height;
-  bool large_caller_id;
-} PhoneStyle;
+typedef enum {
+  PhoneScreenRinging,
+  PhoneScreenCalling,
+  PhoneScreenOnCall,
+  PhoneScreenAccepted,
+  PhoneScreenEnded,
+  PhoneScreenDeclined,
+  PhoneScreenDisconnected,
+  PhoneScreenMissed,
+} PhoneScreenState;
 
 typedef enum {
-  ACCEPTED,
-  DECLINED,
-  DISCONNECTED,
-  ENDED
-} CallStatus;
+  PhoneNoteNone,
+  PhoneNoteQuestion,
+  PhoneNoteError,
+} PhoneNoteKind;
 
 typedef struct {
   Window window;
-  struct {
-    GColor left;
-    GColor right;
-    int16_t boundary;
-  } bg_color;
-
-  Animation *action_bar_animation;
-  Animation *bg_color_animation;
-  Animation *call_status_animation;
-
+  Layer body;
   ActionBarLayer action_bar;
-  Layer core_ui_container;
-  TextLayer caller_id_text_layer;
-  TextLayer call_status_text_layer;
-  StatusBarLayer status_bar;
-  KinoLayer icon_layer;
-  KinoReel *current_icon;
-  ResourceId current_icon_id;
-  bool hid_action_bar;
 
   GBitmap up_bitmap;
   GBitmap select_bitmap;
@@ -153,17 +122,23 @@ typedef struct {
   ClickHandler select_action;
   ClickHandler down_action;
 
-  const PhoneStyle *style;
+  PhoneScreenState state;
+  char name[NAME_BUFFER_LENGTH];
+  char company[NAME_BUFFER_LENGTH];
+  char note[NOTE_BUFFER_LENGTH];
+  PhoneNoteKind note_kind;
+  bool show_hint;
+  bool guard;
+  bool confirm_pending;
+  bool rts_console_installed;
 
-  GFont name_font;
-  GFont long_name_font;
-  GFont status_font;
-
-  char caller_id_text_buf[NAME_BUFFER_LENGTH];
-  char call_status_text_buf[CALL_STATUS_BUFFER_LENGTH];
   EventedTimerID call_duration_timer;
   EventedTimerID window_pop_timer;
+  EventedTimerID hint_timer;
+  EventedTimerID guard_timer;
+  EventedTimerID note_timer;
   time_t call_start_time;
+  int call_seconds;
   VibeScore *vibe_score;
   struct pbl_wallclock_work ring_timer;
   time_t ring_start_time;
@@ -173,61 +148,7 @@ typedef struct {
   TimelineItem *call_response_item;
   bool waiting_for_action_result;
   bool open_reply_menu_on_pop;
-  void *action_handle;
 } PhoneUIData;
-
-// Dynamic layout calculation for rectangular displays based on display height
-// Content area starts after status bar (16px) and we need to fit:
-// - Icon (80x80)
-// - Caller ID text area
-// - Status text area
-// Extra vertical space on larger displays is distributed to improve spacing
-#define PHONE_EXTRA_HEIGHT PBL_IF_RECT_ELSE((PBL_DISPLAY_HEIGHT - 168), 0)
-// Larger round displays shift the whole stack down to keep the 180px spacing
-#define PHONE_ROUND_EXTRA_Y    ((PBL_DISPLAY_HEIGHT > 180) ? 10 : 0)
-#define PHONE_ICON_POS_Y_ROUND (22 + PHONE_ROUND_EXTRA_Y)
-
-// Default style: icon near top, text below
-#define PHONE_ICON_POS_Y_DEFAULT \
-  PBL_IF_RECT_ELSE((25 + PHONE_EXTRA_HEIGHT / 4), PHONE_ICON_POS_Y_ROUND)
-#define PHONE_CALLER_ID_POS_Y_DEFAULT \
-  PBL_IF_RECT_ELSE((102 + PHONE_EXTRA_HEIGHT / 2), 93 + PHONE_ROUND_EXTRA_Y)
-#define PHONE_STATUS_POS_Y_DEFAULT \
-  PBL_IF_RECT_ELSE((142 + PHONE_EXTRA_HEIGHT * 3 / 4), 144 + PHONE_ROUND_EXTRA_Y)
-
-// Large style: more compact icon placement, larger text area
-#define PHONE_ICON_POS_Y_LARGE \
-  PBL_IF_RECT_ELSE((11 + PHONE_EXTRA_HEIGHT / 4), PHONE_ICON_POS_Y_ROUND)
-#define PHONE_CALLER_ID_POS_Y_LARGE \
-  PBL_IF_RECT_ELSE((80 + PHONE_EXTRA_HEIGHT / 2), 88 + PHONE_ROUND_EXTRA_Y)
-#define PHONE_STATUS_POS_Y_LARGE \
-  PBL_IF_RECT_ELSE((138 + PHONE_EXTRA_HEIGHT * 3 / 4), 144 + PHONE_ROUND_EXTRA_Y)
-
-static const PhoneStyle s_phone_style_default = {
-  .icon_size = TimelineResourceSizeLarge,
-  .icon_pos = {ICON_POSITION_X, PHONE_ICON_POS_Y_DEFAULT},
-  .caller_id_pos_y = PHONE_CALLER_ID_POS_Y_DEFAULT,
-  .caller_id_height = 50,
-  .status_pos_y = PHONE_STATUS_POS_Y_DEFAULT,
-  .status_height = 20,
-};
-
-static const PhoneStyle s_phone_style_large = {
-  .icon_size = TimelineResourceSizeLarge,
-  .icon_pos = {ICON_POSITION_X, PHONE_ICON_POS_Y_LARGE},
-  .caller_id_pos_y = PHONE_CALLER_ID_POS_Y_LARGE,
-  .caller_id_height = 60,
-  .status_pos_y = PHONE_STATUS_POS_Y_LARGE,
-  .status_height = 20,
-  .large_caller_id = true,
-};
-
-static const PhoneStyle *s_phone_styles[NumPreferredContentSizes] = {
-  [PreferredContentSizeSmall] = &s_phone_style_default,
-  [PreferredContentSizeMedium] = &s_phone_style_default,
-  [PreferredContentSizeLarge] = &s_phone_style_large,
-  [PreferredContentSizeExtraLarge] = &s_phone_style_large,
-};
 
 static PhoneUIData *s_phone_ui_data;
 static void prv_window_pop(void);
@@ -235,9 +156,6 @@ static void prv_window_pop_with_delay(uint32_t delay_ms);
 static void prv_action_bar_setup(PhoneCallActions actions);
 
 static void prv_set_answer_window(void) {
-#ifdef CONFIG_TOUCH
-  window_set_touch_bridge_disabled(&s_phone_ui_data->window, true);
-#endif
   modal_window_push(&s_phone_ui_data->window, ModalPriorityPhone, false /* don't animate */);
 }
 
@@ -245,257 +163,284 @@ static void prv_set_reply_window(void) {
   modal_window_push(&s_phone_ui_data->window, ModalPriorityNotification, false /* don't animate */);
 }
 
-//! Icon setters.
-// This one will make sure the *previously* set icon resource is destroyed.
-// The final icon set must still be destroyed alongside the reel.
-static void prv_set_icon_resource(TimelineResourceId timeline_res_id) {
-  TimelineResourceInfo timeline_res = {
-    .res_id = timeline_res_id,
-  };
-  AppResourceInfo icon_res_info;
-  timeline_resources_get_id(&timeline_res, s_phone_ui_data->style->icon_size, &icon_res_info);
-  const ResourceId resource = icon_res_info.res_id;
+static void prv_redraw(void) {
+  layer_mark_dirty(&s_phone_ui_data->body);
+}
 
-  // Resetting the same icon shouldn't be animated.
-  if (resource == s_phone_ui_data->current_icon_id) {
+//! Timed flags
+static void prv_cancel_timer(EventedTimerID *timer) {
+  evented_timer_cancel(*timer);
+  *timer = EVENTED_TIMER_INVALID_ID;
+}
+
+static void prv_hint_expired(void *unused) {
+  if (!s_phone_ui_data) {
     return;
   }
-
-  KinoReel *new_image = kino_reel_create_with_resource(resource);
-  KinoReel *old_image = s_phone_ui_data->current_icon;
-  kino_layer_pause(&s_phone_ui_data->icon_layer);
-
-  KinoReel *icon_reel = kino_reel_morph_square_create(old_image, true);
-  kino_reel_transform_set_to_reel(icon_reel, new_image, false);
-  kino_reel_transform_set_transform_duration(icon_reel,
-                                             SQUARE_ANIMATION_FRAMES * ANIMATION_FRAME_MS);
-  kino_layer_set_reel(&s_phone_ui_data->icon_layer, icon_reel, true);
-  kino_layer_play(&s_phone_ui_data->icon_layer);
-  s_phone_ui_data->current_icon = new_image;
-  s_phone_ui_data->current_icon_id = resource;
+  s_phone_ui_data->hint_timer = EVENTED_TIMER_INVALID_ID;
+  s_phone_ui_data->show_hint = false;
+  prv_redraw();
 }
 
-// This will do the wrong thing if called after the action bar is removed, due to the absolute
-// coordinate scheme being offset.
-static void prv_unfold_icon_resource(TimelineResourceId timeline_res_id) {
-  TimelineResourceInfo timeline_res = {
-    .res_id = timeline_res_id,
-  };
-  AppResourceInfo icon_res_info;
-  timeline_resources_get_id(&timeline_res, s_phone_ui_data->style->icon_size, &icon_res_info);
-  const ResourceId resource = icon_res_info.res_id;
-
-  KinoReel *image = kino_reel_create_with_resource(resource);
-  GRect layer_frame = s_phone_ui_data->icon_layer.layer.frame;
-  GSize size = kino_reel_get_size(image);
-  GRect icon_from = {
-    .origin.x = layer_frame.origin.x + (layer_frame.size.w - DOT_SIZE) / 2,
-    .origin.y = layer_frame.origin.y + (layer_frame.size.h - DOT_SIZE) / 2,
-    .size = {DOT_SIZE, DOT_SIZE},
-  };
-  GRect icon_to = {
-    .origin.x = layer_frame.origin.x + (layer_frame.size.w - size.w) / 2,
-    .origin.y = layer_frame.origin.y + (layer_frame.size.h - size.h) / 2,
-    .size = size,
-  };
-  KinoReel *kino_reel = kino_reel_unfold_create(
-      image, false, layer_frame, 0, UNFOLD_DEFAULT_NUM_DELAY_GROUPS, UNFOLD_DEFAULT_GROUP_DELAY);
-  kino_reel_transform_set_from_frame(kino_reel, icon_from);
-  kino_reel_transform_set_to_frame(kino_reel, icon_to);
-  kino_reel_transform_set_transform_duration(kino_reel, UNFOLD_DURATION);
-  kino_reel_scale_segmented_set_deflate_effect(kino_reel, UNFOLD_EXPAND);
-  kino_layer_set_reel(&s_phone_ui_data->icon_layer, kino_reel, true);
-  kino_layer_play(&s_phone_ui_data->icon_layer);
-  s_phone_ui_data->current_icon = image;
-  s_phone_ui_data->current_icon_id = resource;
+static void prv_show_hint(void) {
+  if (!s_phone_ui_data->rts_console_installed) {
+    return;
+  }
+  s_phone_ui_data->show_hint = true;
+  prv_cancel_timer(&s_phone_ui_data->hint_timer);
+  s_phone_ui_data->hint_timer =
+      evented_timer_register(HINT_MS, false /* repeating */, prv_hint_expired, nullptr);
+  prv_redraw();
 }
 
-static void prv_update_color_boundary(void *subject, int16_t boundary) {
-  s_phone_ui_data->bg_color.boundary = boundary;
-  layer_mark_dirty(&s_phone_ui_data->window.layer);
+static void prv_guard_expired(void *unused) {
+  if (!s_phone_ui_data) {
+    return;
+  }
+  s_phone_ui_data->guard_timer = EVENTED_TIMER_INVALID_ID;
+  s_phone_ui_data->guard = false;
 }
 
-static int16_t prv_get_color_boundary(void *subject) {
-  return s_phone_ui_data->bg_color.boundary;
+// The screen changed under the user's thumb: DOWN asks first for a moment.
+static void prv_arm_guard(void) {
+  s_phone_ui_data->guard = true;
+  prv_cancel_timer(&s_phone_ui_data->guard_timer);
+  s_phone_ui_data->guard_timer =
+      evented_timer_register(GUARD_MS, false /* repeating */, prv_guard_expired, nullptr);
 }
 
-static const PropertyAnimationImplementation s_color_slide_animation_impl = {
-  .base =
-      {
-        .update = (AnimationUpdateImplementation)property_animation_update_int16,
-      },
-  .accessors = {
-    .getter = {.int16 = (const Int16Getter)prv_get_color_boundary},
-    .setter = {
-      .int16 = (const Int16Setter)prv_update_color_boundary,
-    },
-  },
+static void prv_note_expired(void *unused) {
+  if (!s_phone_ui_data) {
+    return;
+  }
+  s_phone_ui_data->note_timer = EVENTED_TIMER_INVALID_ID;
+  s_phone_ui_data->note[0] = '\0';
+  s_phone_ui_data->note_kind = PhoneNoteNone;
+  s_phone_ui_data->confirm_pending = false;
+  prv_redraw();
+}
+
+static void prv_set_note(const char *text, PhoneNoteKind kind, uint32_t duration_ms) {
+  strncpy(s_phone_ui_data->note, text, NOTE_BUFFER_LENGTH);
+  s_phone_ui_data->note[NOTE_BUFFER_LENGTH - 1] = '\0';
+  s_phone_ui_data->note_kind = kind;
+  prv_cancel_timer(&s_phone_ui_data->note_timer);
+  s_phone_ui_data->note_timer =
+      evented_timer_register(duration_ms, false /* repeating */, prv_note_expired, nullptr);
+  prv_redraw();
+}
+
+static void prv_clear_note(void) {
+  prv_cancel_timer(&s_phone_ui_data->note_timer);
+  s_phone_ui_data->note[0] = '\0';
+  s_phone_ui_data->note_kind = PhoneNoteNone;
+  s_phone_ui_data->confirm_pending = false;
+}
+
+static void prv_set_state(PhoneScreenState state) {
+  s_phone_ui_data->state = state;
+  prv_redraw();
+}
+
+//! Caller
+static void prv_set_caller(PebblePhoneCaller *caller) {
+  // An empty name means the phone only knows the number.
+  const char *text = (caller->name && (caller->name[0] != '\0')) ? caller->name : caller->number;
+  if (!text) {
+    return;
+  }
+  char collapsed[NAME_BUFFER_LENGTH];
+  if (!phone_format_caller_name_full(text, collapsed, sizeof(collapsed))) {
+    strncpy(collapsed, text, sizeof(collapsed));
+    collapsed[sizeof(collapsed) - 1] = '\0';
+  }
+  phone_format_caller_split(collapsed, s_phone_ui_data->name, NAME_BUFFER_LENGTH,
+                            s_phone_ui_data->company, NAME_BUFFER_LENGTH);
+  prv_redraw();
+}
+
+//! Drawing
+typedef struct {
+  const char *name;
+  const char *company;
+  const char *state;
+} PhoneFit;
+
+// Largest first. The name only keeps the biggest size while it stays within two lines: a third
+// line at that size is a stray fragment. Only the last step may clip.
+static const PhoneFit s_fit_steps[] = {
+  {FONT_KEY_GOTHIC_28_BOLD, FONT_KEY_GOTHIC_18, FONT_KEY_GOTHIC_24_BOLD},
+  {FONT_KEY_GOTHIC_24_BOLD, FONT_KEY_GOTHIC_18, FONT_KEY_GOTHIC_24_BOLD},
+  {FONT_KEY_GOTHIC_24_BOLD, FONT_KEY_GOTHIC_14, FONT_KEY_GOTHIC_18_BOLD},
+  {FONT_KEY_GOTHIC_18_BOLD, FONT_KEY_GOTHIC_14, FONT_KEY_GOTHIC_18_BOLD},
 };
 
-static void prv_set_window_color(GColor color, bool left_to_right) {
-  Animation *color_animation;
-  int16_t width = s_phone_ui_data->window.layer.bounds.size.w;
-  int16_t zero = 0;
-
-  animation_unschedule(s_phone_ui_data->bg_color_animation);
-
-  // Take whichever side is more complete as our starting colour.
-  if (s_phone_ui_data->bg_color.boundary > width / 2) {
-    s_phone_ui_data->bg_color.right = s_phone_ui_data->bg_color.left;
-  } else {
-    s_phone_ui_data->bg_color.left = s_phone_ui_data->bg_color.right;
+static int16_t prv_text_height(GContext *ctx, const char *text, GFont font, int16_t width,
+                               int16_t max_height) {
+  if (!text || (text[0] == '\0')) {
+    return 0;
   }
-
-  if (left_to_right) {
-    s_phone_ui_data->bg_color.left = color;
-    color_animation = property_animation_get_animation(
-        property_animation_create(&s_color_slide_animation_impl, nullptr, &zero, &width));
-    s_phone_ui_data->bg_color.boundary = 0;
-  } else {
-    s_phone_ui_data->bg_color.right = color;
-    color_animation = property_animation_get_animation(
-        property_animation_create(&s_color_slide_animation_impl, nullptr, &width, &zero));
-    s_phone_ui_data->bg_color.boundary = width;
-  }
-  s_phone_ui_data->bg_color_animation = color_animation;
-  animation_set_duration(color_animation, COLOUR_ANIMATION_FRAMES * ANIMATION_FRAME_MS);
-  animation_set_curve(color_animation, AnimationCurveEaseIn);
-  animation_schedule(color_animation);
+  return graphics_text_layout_get_max_used_size(ctx, text, font, GRect(0, 0, width, max_height),
+                                                GTextOverflowModeWordWrap, TEXT_ALIGNMENT, nullptr)
+      .h;
 }
 
-// Names can sometimes actually be phone numbers. We're assuming that phone numbers will always
-// match /^[() +0-9-]+$/
-static bool prv_is_string_a_phone_number(const char *name) {
-  size_t length = strlen(name);
-
-  // Blocked/unknown numbers on Android start with a '-'
-  if ((name[0] == '-') || (length == 0)) {
-    return false;
+static GColor prv_page_color(void) {
+  switch (s_phone_ui_data->state) {
+    case PhoneScreenRinging:
+      return PBL_IF_COLOR_ELSE(GColorMintGreen, GColorWhite);
+    case PhoneScreenEnded:
+    case PhoneScreenDeclined:
+    case PhoneScreenDisconnected:
+    case PhoneScreenMissed:
+      return PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
+    default:
+      return GColorWhite;
   }
+}
 
-  for (size_t i = 0; i < length; ++i) {
-    unsigned char chr = name[i];
-    if ((chr != '(') && (chr != ')') && (chr != '+') && (chr != ' ') && (chr != '-') &&
-        (chr != '.') && !isdigit(chr)) {
-      return false;
+static void prv_state_text(char *text, size_t length, GColor *color) {
+  char duration[16];
+  phone_format_call_duration(s_phone_ui_data->call_seconds, duration, sizeof(duration));
+  *color = GColorBlack;
+  switch (s_phone_ui_data->state) {
+    case PhoneScreenRinging:
+      *color = PBL_IF_COLOR_ELSE(GColorDarkGreen, GColorBlack);
+      strncpy(text, pbl_i18n_get("Incoming call", s_phone_ui_data), length);
+      break;
+    case PhoneScreenCalling:
+      *color = PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack);
+      strncpy(text, pbl_i18n_get("Calling...", s_phone_ui_data), length);
+      break;
+    case PhoneScreenOnCall:
+      snprintf(text, length, "%s  %s", pbl_i18n_get("On call", s_phone_ui_data), duration);
+      break;
+    case PhoneScreenAccepted:
+      strncpy(text, pbl_i18n_get("Call accepted", s_phone_ui_data), length);
+      break;
+    case PhoneScreenEnded:
+      snprintf(text, length, "%s  %s", pbl_i18n_get("Call ended", s_phone_ui_data), duration);
+      break;
+    case PhoneScreenDeclined:
+      *color = PBL_IF_COLOR_ELSE(GColorDarkCandyAppleRed, GColorBlack);
+      strncpy(text, pbl_i18n_get("Declined", s_phone_ui_data), length);
+      break;
+    case PhoneScreenDisconnected:
+      *color = PBL_IF_COLOR_ELSE(GColorDarkCandyAppleRed, GColorBlack);
+      strncpy(text, pbl_i18n_get("Disconnected", s_phone_ui_data), length);
+      break;
+    case PhoneScreenMissed:
+      *color = PBL_IF_COLOR_ELSE(GColorDarkCandyAppleRed, GColorBlack);
+      strncpy(text, pbl_i18n_get("Missed call", s_phone_ui_data), length);
+      break;
+  }
+  text[length - 1] = '\0';
+}
+
+static const char *prv_status_text(GColor *background, GColor *foreground) {
+  *foreground = GColorBlack;
+  *background = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
+  if (s_phone_ui_data->note[0] != '\0') {
+    if (s_phone_ui_data->note_kind == PhoneNoteError) {
+      *background = PBL_IF_COLOR_ELSE(GColorRed, GColorBlack);
+      *foreground = GColorWhite;
     }
+    return s_phone_ui_data->note;
   }
-  return true;
+  if (s_phone_ui_data->show_hint) {
+    return pbl_i18n_get("Hold middle: RTS Console", s_phone_ui_data);
+  }
+  return "";
 }
 
-static bool prv_has_long_name(GFont font) {
-  // Figure out if it's a "long name"
-  // (i.e. one that won't fit a single line at the default font size).
-  const int16_t fudge_some_pixels = 30;
-  const bool line_contains_newline = (strchr(s_phone_ui_data->caller_id_text_buf, '\n') != nullptr);
-  int16_t test_width =
-      s_phone_ui_data->caller_id_text_layer.layer.bounds.size.w + fudge_some_pixels;
-  GSize text_size = graphics_text_layout_get_max_used_size(
-      kernel_ui_get_graphics_context(), s_phone_ui_data->caller_id_text_buf, font,
-      GRect(0, 0, test_width, SINGLE_LINE_BOUND_HEIGHT),
-      s_phone_ui_data->caller_id_text_layer.overflow_mode, GTextAlignmentLeft, nullptr);
-  return (text_size.w > s_phone_ui_data->caller_id_text_layer.layer.bounds.size.w) ||
-         line_contains_newline;
-}
+static void prv_body_update_proc(Layer *layer, GContext *ctx) {
+  const GRect bounds = layer->bounds;
+  graphics_context_set_fill_color(ctx, prv_page_color());
+  graphics_fill_rect(ctx, &bounds);
 
-// Lines taken by the caller id text wrapped in the given font, counted up to one more than
-// max_height holds.
-static int prv_get_caller_id_lines(GFont font, int16_t max_height) {
-  const int16_t font_height = fonts_get_font_height(font);
-  const GSize text_size = graphics_text_layout_get_max_used_size(
-      kernel_ui_get_graphics_context(), s_phone_ui_data->caller_id_text_buf, font,
-      GRect(0, 0, s_phone_ui_data->caller_id_text_layer.layer.bounds.size.w,
-            max_height + font_height),
-      GTextOverflowModeWordWrap, GTextAlignmentLeft, nullptr);
-  return PBL_MAX(PBL_DIV_ROUND_UP(text_size.h, font_height), 1);
-}
+  const char *name = (s_phone_ui_data->name[0] != '\0')
+                         ? s_phone_ui_data->name
+                         : pbl_i18n_get("Unknown caller", s_phone_ui_data);
+  const char *company = s_phone_ui_data->company;
+  char state[STATE_BUFFER_LENGTH];
+  GColor state_color;
+  prv_state_text(state, sizeof(state), &state_color);
 
-// Pick a font the caller id fits in, above the call status. Without a large caller id, the
-// name font is only used for a single line, as for abbreviated names.
-static bool prv_fit_full_name(GFont *font, int *lines) {
-  const PhoneStyle *style = s_phone_ui_data->style;
-  const int16_t max_height = style->status_pos_y - style->caller_id_pos_y;
-  const GFont fonts[] = {s_phone_ui_data->name_font, s_phone_ui_data->long_name_font};
-  for (unsigned i = 0; i < PBL_ARRAY_SIZE(fonts); ++i) {
-    const bool single_line = (i == 0) && !style->large_caller_id;
-    const int font_lines = prv_get_caller_id_lines(fonts[i], max_height);
-    if (single_line && (font_lines > 1)) {
+  // The text keeps clear of the action bar, on whichever side it is.
+  const GRect content = PBL_IF_RECT_ELSE(action_bar_layer_preferred_inset_bounds(bounds),
+                                         action_bar_layer_centered_content_bounds(bounds));
+  const int16_t text_x = content.origin.x + TEXT_MARGIN;
+  const int16_t width = content.size.w - 2 * TEXT_MARGIN;
+  const int16_t status_y = bounds.size.h - STATUS_HEIGHT;
+  const int16_t available = status_y - 4;
+
+  // Find the largest step at which the whole block fits above the status line.
+  unsigned step;
+  int16_t name_h = 0;
+  int16_t company_h = 0;
+  int16_t state_h = 0;
+  int16_t block = 0;
+  for (step = 0; step < PBL_ARRAY_SIZE(s_fit_steps); step++) {
+    const PhoneFit *fit = &s_fit_steps[step];
+    const GFont name_font = fonts_get_system_font(fit->name);
+    name_h = prv_text_height(ctx, name, name_font, width, bounds.size.h);
+    company_h =
+        prv_text_height(ctx, company, fonts_get_system_font(fit->company), width, bounds.size.h);
+    state_h = prv_text_height(ctx, state, fonts_get_system_font(fit->state), width, bounds.size.h);
+    block = name_h + (company_h ? company_h + TEXT_GAP : 0) + TEXT_GAP + state_h;
+    if ((step == 0) && (name_h > 2 * fonts_get_font_height(name_font))) {
       continue;
     }
-    const int layout_lines = single_line ? 1 : PBL_MAX(font_lines, 2);
-    if (layout_lines * fonts_get_font_height(fonts[i]) <= max_height) {
-      *font = fonts[i];
-      *lines = layout_lines;
-      return true;
+    if (block <= available) {
+      break;
     }
   }
-  return false;
-}
+  if (step == PBL_ARRAY_SIZE(s_fit_steps)) {
+    step = PBL_ARRAY_SIZE(s_fit_steps) - 1;
+  }
+  const PhoneFit *fit = &s_fit_steps[step];
 
-//! Text setters
-static void prv_set_caller_id_text(PebblePhoneCaller *caller) {
-  if (!caller->name && !caller->number) {
+  // Gothic draws a few pixels below the top of its box; the offsets even out the gaps.
+  int16_t y = PBL_MAX((available - block) / 2 + 2, 2);
+  graphics_context_set_text_color(ctx, GColorBlack);
+  graphics_draw_text(ctx, name, fonts_get_system_font(fit->name),
+                     GRect(text_x, y - 3, width, name_h + 8), GTextOverflowModeWordWrap,
+                     TEXT_ALIGNMENT, nullptr);
+  y += name_h;
+  if (company_h) {
+    graphics_context_set_text_color(ctx, PBL_IF_COLOR_ELSE(GColorDarkGray, GColorBlack));
+    graphics_draw_text(ctx, company, fonts_get_system_font(fit->company),
+                       GRect(text_x, y - 1, width, company_h + 8), GTextOverflowModeWordWrap,
+                       TEXT_ALIGNMENT, nullptr);
+    y += company_h + TEXT_GAP;
+  }
+  y += TEXT_GAP;
+  graphics_context_set_text_color(ctx, state_color);
+  graphics_draw_text(ctx, state, fonts_get_system_font(fit->state),
+                     GRect(text_x, y - 3, width, state_h + 8), GTextOverflowModeWordWrap,
+                     TEXT_ALIGNMENT, nullptr);
+
+  // The status line is pinned, so a message never moves anything else.
+  GColor status_bg;
+  GColor status_fg;
+  const char *status = prv_status_text(&status_bg, &status_fg);
+  if (status[0] == '\0') {
     return;
   }
-
-  const char *caller_text = caller->name ?: caller->number;
-  // Occasionally a name comes in as a number, and vice versa
-  const bool is_phone_number = prv_is_string_a_phone_number(caller_text);
-  GFont caller_id_font = nullptr;
-  int lines = 1;
-  if (is_phone_number) {
-    phone_format_phone_number(caller_text, s_phone_ui_data->caller_id_text_buf, NAME_BUFFER_LENGTH);
-    text_layer_set_overflow_mode(&s_phone_ui_data->caller_id_text_layer, GTextOverflowModeWordWrap);
-  } else if (!phone_format_caller_name_full(caller_text, s_phone_ui_data->caller_id_text_buf,
-                                            NAME_BUFFER_LENGTH) ||
-             !prv_fit_full_name(&caller_id_font, &lines)) {
-    // Fall back to initials when the full name does not fit.
-    phone_format_caller_name(caller_text, s_phone_ui_data->caller_id_text_buf, NAME_BUFFER_LENGTH);
+  const GRect line = GRect(content.origin.x, status_y, content.size.w, STATUS_HEIGHT);
+  graphics_context_set_fill_color(ctx, status_bg);
+  graphics_fill_rect(ctx, &line);
+  GFont font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+  const int16_t status_w = width;
+  if (prv_text_height(ctx, status, font, status_w, bounds.size.h) > 22) {
+    font = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
   }
-
-  if (caller_id_font) {
-    // Picked along with the full name.
-  } else if (s_phone_ui_data->style->large_caller_id) {
-    caller_id_font = s_phone_ui_data->name_font;
-    lines++;
-  } else if (prv_has_long_name(s_phone_ui_data->name_font)) {
-    caller_id_font = s_phone_ui_data->long_name_font;
-    lines++;
-  } else {
-    caller_id_font = s_phone_ui_data->name_font;
-  }
-
-  text_layer_set_font(&s_phone_ui_data->caller_id_text_layer, caller_id_font);
-  if (lines == 1) {
-    s_phone_ui_data->caller_id_text_layer.layer.bounds.origin.y = SINGLE_LINE_BOUND_OFFSET;
-  } else {
-    s_phone_ui_data->caller_id_text_layer.layer.bounds.origin.y = DOUBLE_LINE_BOUND_OFFSET;
-  }
-  const int16_t content_height = lines * fonts_get_font_height(caller_id_font);
-#if PBL_ROUND
-  if (PBL_DISPLAY_HEIGHT > 180) {
-    // Bounds origin shifts both the layer and its text box.
-    const int16_t text_offset = fonts_get_font_cap_offset(caller_id_font) +
-                                2 * s_phone_ui_data->caller_id_text_layer.layer.bounds.origin.y;
-    s_phone_ui_data->caller_id_text_layer.layer.frame.origin.y =
-        prv_has_long_name(caller_id_font)
-            ? s_phone_ui_data->style->caller_id_pos_y
-            : (PBL_DISPLAY_HEIGHT - fonts_get_font_height(caller_id_font)) / 2 - text_offset;
-  }
-#endif
-  s_phone_ui_data->caller_id_text_layer.layer.bounds.size.h = content_height;
-  s_phone_ui_data->caller_id_text_layer.layer.frame.size.h =
-      PBL_MAX(s_phone_ui_data->style->caller_id_height, content_height);
-  text_layer_set_text(&s_phone_ui_data->caller_id_text_layer, s_phone_ui_data->caller_id_text_buf);
-}
-
-//! Window background rendering
-static void prv_window_update_proc(Layer *layer, GContext *ctx) {
-  graphics_context_set_fill_color(ctx, s_phone_ui_data->bg_color.left);
-  graphics_fill_rect(ctx, &GRect(0, 0, s_phone_ui_data->bg_color.boundary, layer->bounds.size.h));
-  graphics_context_set_fill_color(ctx, s_phone_ui_data->bg_color.right);
-  graphics_fill_rect(ctx, &GRect(s_phone_ui_data->bg_color.boundary, 0, layer->bounds.size.w,
-                                 layer->bounds.size.h));
+  const int16_t status_h = prv_text_height(ctx, status, font, status_w, bounds.size.h);
+  const int16_t status_text_y =
+      PBL_MAX(status_y + (STATUS_HEIGHT - status_h) / 2 - 2, status_y - 2);
+  graphics_context_set_text_color(ctx, status_fg);
+  graphics_draw_text(ctx, status, font, GRect(text_x, status_text_y, status_w, STATUS_HEIGHT + 2),
+                     GTextOverflowModeWordWrap, TEXT_ALIGNMENT, nullptr);
 }
 
 //! Ring functionality
@@ -550,91 +495,30 @@ static void prv_stop_ringing(void) {
   vibes_cancel();
 }
 
-//! Call duration related functions
-static void prv_show_call_status(void) {
-  layer_set_hidden(&s_phone_ui_data->call_status_text_layer.layer, false);
-  s_phone_ui_data->call_status_text_layer.layer.bounds.origin.y = DURATION_ANIMATION_START_OFFSET;
-  Animation *upward = property_animation_get_animation(property_animation_create_bounds_origin(
-      &s_phone_ui_data->call_status_text_layer.layer, &GPoint(0, DURATION_ANIMATION_START_OFFSET),
-      &GPoint(0, -BOUNCEBACK_DISTANCE)));
-  animation_set_curve(upward, AnimationCurveEaseIn);
-  animation_set_duration(upward, DURATION_APPEAR_ANIMATION_FRAMES * ANIMATION_FRAME_MS);
-
-  Animation *bounceback = property_animation_get_animation(
-      property_animation_create_bounds_origin(&s_phone_ui_data->call_status_text_layer.layer,
-                                              &GPoint(0, -BOUNCEBACK_DISTANCE), &GPointZero));
-  animation_set_curve(bounceback, AnimationCurveEaseOut);
-  animation_set_duration(bounceback, BOUNCEBACK_ANIMATION_FRAMES * ANIMATION_FRAME_MS);
-
-  Animation *animation = animation_sequence_create(upward, bounceback, nullptr);
-  s_phone_ui_data->call_status_animation = animation;
-  animation_schedule(animation);
-}
-
+//! Call duration
 static void prv_update_call_time(void *unused) {
-  if (s_phone_ui_data == nullptr) {
+  if ((s_phone_ui_data == nullptr) || (s_phone_ui_data->call_start_time == 0)) {
     return;
   }
-  if (s_phone_ui_data->call_start_time == 0) {
-    return;
-  }
-
-  if (layer_get_hidden(&s_phone_ui_data->call_status_text_layer.layer)) {
-    prv_show_call_status();
-  }
-  const time_t duration = pbl_realtime() - s_phone_ui_data->call_start_time;
-  const int seconds = duration % PBL_SEC_PER_MIN;
-  int minutes = (duration - seconds) / PBL_SEC_PER_MIN;
-  if (minutes >= PBL_MIN_PER_HOUR) {
-    const int hours = minutes / PBL_MIN_PER_HOUR;
-    minutes = minutes % PBL_MIN_PER_HOUR;
-    snprintf(s_phone_ui_data->call_status_text_buf, CALL_STATUS_BUFFER_LENGTH, "%u:%02u:%02u",
-             hours, minutes, seconds);
-  } else {
-    snprintf(s_phone_ui_data->call_status_text_buf, CALL_STATUS_BUFFER_LENGTH, "%u:%02u", minutes,
-             seconds);
-  }
-  text_layer_set_text(&s_phone_ui_data->call_status_text_layer,
-                      s_phone_ui_data->call_status_text_buf);
+  s_phone_ui_data->call_seconds = (int)(pbl_realtime() - s_phone_ui_data->call_start_time);
+  prv_redraw();
 }
 
 static void prv_start_call_duration_timer(void) {
   if (s_phone_ui_data->call_start_time == 0) {
     s_phone_ui_data->call_start_time = pbl_realtime();
   }
-
   evented_timer_cancel(s_phone_ui_data->call_duration_timer);
   s_phone_ui_data->call_duration_timer =
       evented_timer_register(1000, true /* repeating */, prv_update_call_time, nullptr);
-
-  // Update call time immediately
   prv_update_call_time(nullptr);
 }
 
+// Stops the clock and keeps how long the call lasted, for the end screen.
 static void prv_stop_call_duration_timer(void) {
-  evented_timer_cancel(s_phone_ui_data->call_duration_timer);
-  s_phone_ui_data->call_duration_timer = EVENTED_TIMER_INVALID_ID;
+  prv_update_call_time(nullptr);
+  prv_cancel_timer(&s_phone_ui_data->call_duration_timer);
   s_phone_ui_data->call_start_time = 0;
-}
-
-static void prv_set_status_text(CallStatus status) {
-  if (status == ACCEPTED) {
-    pbl_i18n_get_with_buffer("Call Accepted", s_phone_ui_data->call_status_text_buf,
-                             CALL_STATUS_BUFFER_LENGTH);
-  } else if (status == DISCONNECTED) {
-    pbl_i18n_get_with_buffer("Disconnected", s_phone_ui_data->call_status_text_buf,
-                             CALL_STATUS_BUFFER_LENGTH);
-  } else if (status == ENDED) {
-    pbl_i18n_get_with_buffer("Call Ended", s_phone_ui_data->call_status_text_buf,
-                             CALL_STATUS_BUFFER_LENGTH);
-  } else {
-    pbl_i18n_get_with_buffer("Call Declined", s_phone_ui_data->call_status_text_buf,
-                             CALL_STATUS_BUFFER_LENGTH);
-  }
-
-  text_layer_set_text(&s_phone_ui_data->call_status_text_layer,
-                      s_phone_ui_data->call_status_text_buf);
-  prv_show_call_status();
 }
 
 // Handles cleanup when the SMS reply menu closes
@@ -693,17 +577,16 @@ static void prv_open_reply_action_menu(void *unused) {
 static void prv_answer_click_handler(ClickRecognizerRef recognizer, void *unused) {
   prv_stop_ringing();
   phone_call_answer();
-
-  // This must be called before prv_set_status_text, otherwise the text will not be centered
-  prv_action_bar_setup(s_phone_ui_data->show_ongoing_call_ui ? PhoneCallActions_Decline
-                                                             : PhoneCallActions_None);
-  prv_set_window_color(ACCEPT_COLOR, false);
-  prv_set_icon_resource(TIMELINE_RESOURCE_DURING_PHONE_CALL);
+  prv_clear_note();
 
   if (s_phone_ui_data->show_ongoing_call_ui) {
+    prv_action_bar_setup(PhoneCallActions_Decline);
     prv_start_call_duration_timer();
+    prv_set_state(PhoneScreenOnCall);
+    prv_show_hint();
   } else {
-    prv_set_status_text(ACCEPTED);
+    prv_action_bar_setup(PhoneCallActions_None);
+    prv_set_state(PhoneScreenAccepted);
     prv_window_pop_with_delay(ACCEPT_DELAY_MS);
   }
 
@@ -714,18 +597,26 @@ static void prv_decline_call(void) {
   prv_stop_ringing();
   phone_call_decline();
 
+  const bool was_on_call = (s_phone_ui_data->state == PhoneScreenOnCall);
   prv_stop_call_duration_timer();
-  prv_set_icon_resource(TIMELINE_RESOURCE_DISMISSED_PHONE_CALL);
-  prv_set_window_color(DECLINE_COLOR, true);
-
-  // This must be called before prv_set_status_text, otherwise the text will not be centered
+  prv_clear_note();
+  s_phone_ui_data->show_hint = false;
   prv_action_bar_setup(PhoneCallActions_None);
-  prv_set_status_text(DECLINED);
+  prv_set_state(was_on_call ? PhoneScreenEnded : PhoneScreenDeclined);
 }
 
 static void prv_decline_click_handler(ClickRecognizerRef recognizer, void *unused) {
+  if (s_phone_ui_data->guard && !s_phone_ui_data->confirm_pending) {
+    const bool ringing = (s_phone_ui_data->state == PhoneScreenRinging);
+    prv_set_note(pbl_i18n_get(ringing ? "Press again to decline" : "Press again to hang up",
+                              s_phone_ui_data),
+                 PhoneNoteQuestion, CONFIRM_MS);
+    s_phone_ui_data->confirm_pending = true;
+    return;
+  }
   prv_decline_call();
-  prv_window_pop_with_delay(DECLINE_DELAY_MS);
+  prv_window_pop_with_delay((s_phone_ui_data->state == PhoneScreenEnded) ? CALL_END_DELAY_MS
+                                                                         : DECLINE_DELAY_MS);
 }
 
 static void prv_sms_reply_click_handler(ClickRecognizerRef recognizer, void *unused) {
@@ -751,62 +642,33 @@ static void prv_sms_reply_click_handler(ClickRecognizerRef recognizer, void *unu
   }
 }
 
+// Holding SELECT hands the call to the RTS Console app, which shows it with the audio controls;
+// the call itself goes on. This screen goes away: it is a modal, so it would otherwise stay on
+// top of the app.
+static void prv_open_rts_console_handler(ClickRecognizerRef recognizer, void *unused) {
+  const PhoneScreenState state = s_phone_ui_data->state;
+  if ((state != PhoneScreenRinging) && (state != PhoneScreenOnCall) &&
+      (state != PhoneScreenCalling)) {
+    return;
+  }
+  const Uuid uuid = RTS_CONSOLE_UUID;
+  const AppInstallId id = app_install_get_id_for_uuid(&uuid);
+  if (id == INSTALL_ID_INVALID) {
+    prv_set_note(pbl_i18n_get("RTS Console is not installed", s_phone_ui_data), PhoneNoteError,
+                 NOTE_MS);
+    return;
+  }
+  prv_window_pop();
+  app_manager_put_launch_app_event(&(AppLaunchEventConfig){
+    .id = id,
+    .common.reason = APP_LAUNCH_USER,
+    .common.button = BUTTON_ID_SELECT,
+  });
+}
+
 static void prv_pop_click_handler(ClickRecognizerRef recognizer, void *unused) {
   prv_stop_ringing();
   prv_window_pop();
-}
-
-//! Action bar animation
-static void prv_hide_action_bar(void) {
-  if (s_phone_ui_data->hid_action_bar) {
-    return;
-  }
-  s_phone_ui_data->hid_action_bar = true;
-
-  const GRect window_bounds = s_phone_ui_data->window.layer.bounds;
-  const int16_t bar_width = PBL_IF_RECT_ELSE(ACTION_BAR_WIDTH, 0);
-  const bool bar_on_right = !s_phone_ui_data->action_bar.on_left;
-  GRect offscreen =
-      GRect(bar_on_right ? window_bounds.size.w : -bar_width, 0, bar_width, window_bounds.size.h);
-  Animation *action_bar_animation =
-      property_animation_get_animation(property_animation_create_layer_frame(
-          &s_phone_ui_data->action_bar.layer, nullptr, &offscreen));
-  animation_set_duration(action_bar_animation,
-                         ACTION_BAR_DISAPPEAR_ANIMATION_FRAMES * ANIMATION_FRAME_MS);
-  animation_set_curve(action_bar_animation, AnimationCurveEaseIn);
-  const int16_t shift =
-      (bar_on_right ? 1 : -1) * (PBL_IF_RECT_ELSE(ACTION_BAR_WIDTH / 2, 0) + BOUNCEBACK_DISTANCE);
-  GPoint overshoot = GPoint(shift, 0);
-  Animation *ui_movement = property_animation_get_animation(property_animation_create_bounds_origin(
-      &s_phone_ui_data->core_ui_container, nullptr, &overshoot));
-  animation_set_curve(ui_movement, AnimationCurveEaseIn);
-  animation_set_duration(ui_movement, 3 * ANIMATION_FRAME_MS);
-  const int16_t settle = (bar_on_right ? 1 : -1) * PBL_IF_RECT_ELSE(ACTION_BAR_WIDTH / 2, 0);
-  Animation *ui_bounceback =
-      property_animation_get_animation(property_animation_create_bounds_origin(
-          &s_phone_ui_data->core_ui_container, &overshoot, &GPoint(settle, 0)));
-  animation_set_curve(ui_bounceback, AnimationCurveEaseOut);
-  animation_set_duration(ui_bounceback, 2 * ANIMATION_FRAME_MS);
-  Animation *ui_animation = animation_sequence_create(ui_movement, ui_bounceback, nullptr);
-  Animation *combined = animation_spawn_create(action_bar_animation, ui_animation, nullptr);
-  s_phone_ui_data->action_bar_animation = combined;
-  animation_schedule(combined);
-#if PBL_ROUND
-  // Restore the full-width, centred text when the action bar is removed.
-  const uint16_t text_width = window_bounds.size.w - 2 * TEXT_MARGIN_WIDTH;
-  TextLayer *text_layers[] = {
-    &s_phone_ui_data->caller_id_text_layer,
-    &s_phone_ui_data->call_status_text_layer,
-  };
-  for (unsigned i = 0; i < PBL_ARRAY_SIZE(text_layers); ++i) {
-    TextLayer *text_layer = text_layers[i];
-    text_layer->layer.frame.origin.x = TEXT_MARGIN_WIDTH;
-    text_layer->layer.frame.size.w = text_width;
-    text_layer->layer.bounds.size.w = text_width;
-    text_layer_set_text_alignment(text_layer, GTextAlignmentCenter);
-  }
-  s_phone_ui_data->icon_layer.layer.frame.origin.x = action_bar_layer_centered_origin_x(ICON_WIDTH);
-#endif
 }
 
 //! Action bar setup functions
@@ -819,6 +681,26 @@ static void prv_set_action_bar_icon(ButtonId button, ResourceId resource, GBitma
   gbitmap_deinit(storage);
   gbitmap_init_with_resource_system(storage, SYSTEM_APP, resource);
   action_bar_layer_set_icon(&s_phone_ui_data->action_bar, button, storage);
+}
+
+// Names can sometimes actually be phone numbers. We're assuming that phone numbers will always
+// match /^[() +0-9-]+$/
+static bool prv_is_string_a_phone_number(const char *name) {
+  size_t length = strlen(name);
+
+  // Blocked/unknown numbers on Android start with a '-'
+  if ((name[0] == '-') || (length == 0)) {
+    return false;
+  }
+
+  for (size_t i = 0; i < length; ++i) {
+    unsigned char chr = name[i];
+    if ((chr != '(') && (chr != ')') && (chr != '+') && (chr != ' ') && (chr != '-') &&
+        (chr != '.') && !isdigit(chr)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Returns the appropriate app id for the given phone number and call source
@@ -897,6 +779,8 @@ static void prv_click_config_provider(void *context) {
   if (s_phone_ui_data->select_action) {
     window_single_click_subscribe(BUTTON_ID_SELECT, s_phone_ui_data->select_action);
   }
+  window_long_click_subscribe(BUTTON_ID_SELECT, LONG_PRESS_MS, prv_open_rts_console_handler,
+                              nullptr);
 
   if (s_phone_ui_data->down_action) {
     window_single_click_subscribe(BUTTON_ID_DOWN, s_phone_ui_data->down_action);
@@ -914,42 +798,30 @@ static void prv_action_bar_setup(PhoneCallActions actions) {
   ResourceId select_icon = RESOURCE_ID_INVALID;
   ResourceId down_icon = RESOURCE_ID_INVALID;
 
-  if (actions) {
-    if (actions & PhoneCallActions_Answer) {
-      s_phone_ui_data->up_action = prv_answer_click_handler;
-      up_icon = RESOURCE_ID_ACTION_BAR_ICON_CHECK;
-    }
-
-    if (actions & PhoneCallActions_Reply) {
-      // Move to top if that place isn't taken
-      if (!s_phone_ui_data->up_action) {
-        s_phone_ui_data->up_action = prv_sms_reply_click_handler;
-        up_icon = RESOURCE_ID_ACTION_BAR_ICON_SMS;
-      } else {
-        s_phone_ui_data->select_action = prv_sms_reply_click_handler;
-        select_icon = RESOURCE_ID_ACTION_BAR_ICON_SMS;
-      }
-    }
-
-    if (actions & PhoneCallActions_Decline) {
-      s_phone_ui_data->down_action = prv_decline_click_handler;
-      down_icon = RESOURCE_ID_ACTION_BAR_ICON_X;
-    }
-
-    prv_set_action_bar_icon(BUTTON_ID_UP, up_icon, &s_phone_ui_data->up_bitmap);
-    prv_set_action_bar_icon(BUTTON_ID_SELECT, select_icon, &s_phone_ui_data->select_bitmap);
-    prv_set_action_bar_icon(BUTTON_ID_DOWN, down_icon, &s_phone_ui_data->down_bitmap);
-  } else {
-    prv_hide_action_bar();
+  if (actions & PhoneCallActions_Answer) {
+    s_phone_ui_data->up_action = prv_answer_click_handler;
+    up_icon = RESOURCE_ID_ACTION_BAR_ICON_CHECK;
   }
+
+  if (actions & PhoneCallActions_Reply) {
+    s_phone_ui_data->select_action = prv_sms_reply_click_handler;
+    select_icon = RESOURCE_ID_ACTION_BAR_ICON_SMS;
+  } else if ((actions != PhoneCallActions_None) && s_phone_ui_data->rts_console_installed) {
+    // Nothing on a short press; the dots say there is more behind a long one.
+    select_icon = RESOURCE_ID_ACTION_BAR_ICON_MORE;
+  }
+
+  if (actions & PhoneCallActions_Decline) {
+    s_phone_ui_data->down_action = prv_decline_click_handler;
+    down_icon = RESOURCE_ID_ACTION_BAR_ICON_X;
+  }
+
+  prv_set_action_bar_icon(BUTTON_ID_UP, up_icon, &s_phone_ui_data->up_bitmap);
+  prv_set_action_bar_icon(BUTTON_ID_SELECT, select_icon, &s_phone_ui_data->select_bitmap);
+  prv_set_action_bar_icon(BUTTON_ID_DOWN, down_icon, &s_phone_ui_data->down_bitmap);
 
   action_bar_layer_set_click_config_provider(&s_phone_ui_data->action_bar,
                                              prv_click_config_provider);
-}
-
-//! Put the correct data in the 3 text fields
-static void prv_display_caller_info(PebblePhoneCaller *caller) {
-  prv_set_caller_id_text(caller);
 }
 
 static void prv_phone_ui_deinit(void) {
@@ -957,30 +829,18 @@ static void prv_phone_ui_deinit(void) {
     return;
   }
 
-  kino_layer_pause(&s_phone_ui_data->icon_layer);
-  kino_layer_deinit(&s_phone_ui_data->icon_layer);
-  // The reels will destroy intermediate images, but not the one currently on screen
-  // clean it up here.
-  kino_reel_destroy(s_phone_ui_data->current_icon);
-
-  animation_unschedule(s_phone_ui_data->bg_color_animation);
-  animation_unschedule(s_phone_ui_data->action_bar_animation);
-  animation_unschedule(s_phone_ui_data->call_status_animation);
-  s_phone_ui_data->current_icon = nullptr;
-  s_phone_ui_data->current_icon_id = 0;
-
-  status_bar_layer_deinit(&s_phone_ui_data->status_bar);
   gbitmap_deinit(&s_phone_ui_data->up_bitmap);
   gbitmap_deinit(&s_phone_ui_data->select_bitmap);
   gbitmap_deinit(&s_phone_ui_data->down_bitmap);
 
-  text_layer_deinit(&s_phone_ui_data->call_status_text_layer);
-  text_layer_deinit(&s_phone_ui_data->caller_id_text_layer);
-
   evented_timer_cancel(s_phone_ui_data->call_duration_timer);
   evented_timer_cancel(s_phone_ui_data->window_pop_timer);
+  evented_timer_cancel(s_phone_ui_data->hint_timer);
+  evented_timer_cancel(s_phone_ui_data->guard_timer);
+  evented_timer_cancel(s_phone_ui_data->note_timer);
 
   action_bar_layer_deinit(&s_phone_ui_data->action_bar);
+  layer_deinit(&s_phone_ui_data->body);
 
   pbl_i18n_free_all(s_phone_ui_data);
 
@@ -1028,6 +888,7 @@ static void prv_window_pop_cb(void *unused) {
 }
 
 static void prv_window_pop_with_delay(uint32_t delay_ms) {
+  evented_timer_cancel(s_phone_ui_data->window_pop_timer);
   s_phone_ui_data->window_pop_timer =
       evented_timer_register(delay_ms, false /* repeating */, prv_window_pop_cb, nullptr);
 }
@@ -1039,106 +900,31 @@ static void prv_phone_ui_init(void) {
 
   s_phone_ui_data = pbl_zalloc_check(sizeof(PhoneUIData));
   pbl_wallclock_work_init(&s_phone_ui_data->ring_timer, prv_ring);
-  s_phone_ui_data->hid_action_bar = false;
 
-  s_phone_ui_data->style = s_phone_styles[system_theme_get_content_size()];
-
-  const PhoneStyle *style = s_phone_ui_data->style;
-  s_phone_ui_data->name_font = system_theme_get_font(TextStyleFont_Title);
-  s_phone_ui_data->long_name_font =
-      system_theme_get_font(PBL_IF_RECT_ELSE(TextStyleFont_Header, TextStyleFont_Title));
-  s_phone_ui_data->status_font = PBL_IF_RECT_ELSE(system_theme_get_font(TextStyleFont_Header),
-                                                  fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
+  const Uuid uuid = RTS_CONSOLE_UUID;
+  s_phone_ui_data->rts_console_installed =
+      (app_install_get_id_for_uuid(&uuid) != INSTALL_ID_INVALID);
 
   Window *window = &s_phone_ui_data->window;
 
   window_init(window, WINDOW_NAME("Phone"));
   window_set_status_bar_icon(window, (GBitmap *)&s_status_icon_phone_bitmap);
-  layer_set_update_proc(&window->layer, prv_window_update_proc);
   window_set_window_handlers(&s_phone_ui_data->window, &(WindowHandlers){
                                                          .unload = prv_handle_window_unload,
                                                        });
   window_set_overrides_back_button(window, true);
-  s_phone_ui_data->bg_color.left = DEFAULT_COLOR;
-  s_phone_ui_data->bg_color.right = DEFAULT_COLOR;
-  s_phone_ui_data->bg_color.boundary = 0;
-
-#if PBL_RECT
-  const int16_t width = window->layer.bounds.size.w - (TEXT_MARGIN_WIDTH * 2);
+  window_set_background_color(window, GColorWhite);
+#ifdef CONFIG_TOUCH
+  // A sleeve on the glass must not answer, decline or hang up: only the buttons act here.
+  window_set_touch_bridge_disabled(window, true);
 #endif
 
-  // Container layer
-  layer_init(&s_phone_ui_data->core_ui_container, &window->layer.bounds);
-  layer_add_child(&window->layer, &s_phone_ui_data->core_ui_container);
+  layer_init(&s_phone_ui_data->body, &window->layer.bounds);
+  layer_set_update_proc(&s_phone_ui_data->body, prv_body_update_proc);
+  layer_add_child(&window->layer, &s_phone_ui_data->body);
 
-  // Status bar
-  status_bar_layer_init(&s_phone_ui_data->status_bar);
-  GRect status_bar_frame = PBL_IF_RECT_ELSE(
-      action_bar_layer_preferred_inset_bounds(window->layer.bounds), window->layer.bounds);
-  status_bar_frame.size.h = STATUS_BAR_LAYER_HEIGHT;
-  layer_set_frame(&s_phone_ui_data->status_bar.layer, &status_bar_frame);
-  status_bar_layer_set_colors(&s_phone_ui_data->status_bar,
-                              PBL_IF_COLOR_ELSE(GColorClear, GColorWhite), GColorBlack);
-  layer_add_child(&s_phone_ui_data->core_ui_container, &s_phone_ui_data->status_bar.layer);
-
-  // Icon
-  GPoint icon_pos = style->icon_pos;
-#if PBL_RECT
-  if (!action_bar_layer_is_on_right()) {
-    icon_pos.x += ACTION_BAR_WIDTH;
-  }
-#else
-  icon_pos.x = action_bar_layer_centered_origin_x(ICON_WIDTH);
-#endif
-  kino_layer_init(&s_phone_ui_data->icon_layer, &(GRect){icon_pos, {ICON_WIDTH, ICON_WIDTH}});
-  kino_layer_set_alignment(&s_phone_ui_data->icon_layer, GAlignCenter);
-  layer_add_child(&s_phone_ui_data->core_ui_container, &s_phone_ui_data->icon_layer.layer);
-
-#if PBL_RECT
-  const bool action_bar_on_right = action_bar_layer_is_on_right();
-  const int16_t content_x = action_bar_layer_get_content_origin_x();
-  const int16_t text_frame_x = TEXT_MARGIN_WIDTH + content_x;
-  const int16_t text_frame_w = width - content_x;
-  const int16_t text_bounds_w =
-      width - content_x - (action_bar_on_right ? TEXT_RIGHTSIDE_PADDING : 0);
-#else
-  // Centre the caller and status text on the round display, clear of the
-  // action bar that overlays its edge.
-  const GRect content_bounds = action_bar_layer_centered_content_bounds(window->layer.bounds);
-  const int16_t text_frame_x = content_bounds.origin.x;
-  const int16_t text_frame_w = content_bounds.size.w;
-  const int16_t text_bounds_w = content_bounds.size.w;
-#endif
-  const GTextAlignment phone_text_alignment = GTextAlignmentCenter;
-
-  // Caller ID text
-  const GRect caller_id_text_rect =
-      GRect(text_frame_x, style->caller_id_pos_y, text_frame_w, style->caller_id_height);
-  text_layer_init_with_parameters(&s_phone_ui_data->caller_id_text_layer, &caller_id_text_rect,
-                                  nullptr, nullptr, GColorBlack,
-                                  PBL_IF_COLOR_ELSE(GColorClear, GColorWhite), phone_text_alignment,
-                                  GTextOverflowModeTrailingEllipsis);
-  layer_add_child(&s_phone_ui_data->core_ui_container,
-                  &s_phone_ui_data->caller_id_text_layer.layer);
-  // Shrink the bounds but not the frame size to allow for centering when action bar removed
-  s_phone_ui_data->caller_id_text_layer.layer.bounds.size.w = text_bounds_w;
-
-  // Status text
-  const GRect call_status_text_rect =
-      GRect(text_frame_x, style->status_pos_y, text_frame_w, style->status_height);
-  text_layer_init_with_parameters(&s_phone_ui_data->call_status_text_layer, &call_status_text_rect,
-                                  nullptr, s_phone_ui_data->status_font, GColorBlack,
-                                  PBL_IF_COLOR_ELSE(GColorClear, GColorWhite), phone_text_alignment,
-                                  GTextOverflowModeTrailingEllipsis);
-  layer_set_hidden(&s_phone_ui_data->call_status_text_layer.layer, true);
-  layer_set_clips(&s_phone_ui_data->call_status_text_layer.layer, false);
-  layer_add_child(&s_phone_ui_data->core_ui_container,
-                  &s_phone_ui_data->call_status_text_layer.layer);
-  // Shrink the bounds but not the frame size to allow for centering when action bar removed
-  s_phone_ui_data->call_status_text_layer.layer.bounds.size.w = text_bounds_w;
-
-  // Action bar
   action_bar_layer_init(&s_phone_ui_data->action_bar);
+  action_bar_layer_set_background_color(&s_phone_ui_data->action_bar, GColorBlack);
   action_bar_layer_add_to_window(&s_phone_ui_data->action_bar, window);
 
   modal_window_push(window, ModalPriorityCritical, true /* animated */);
@@ -1169,12 +955,11 @@ void phone_ui_handle_incoming_call(PebblePhoneCaller *caller, bool show_ongoing_
 
   prv_phone_ui_init();
   s_phone_ui_data->show_ongoing_call_ui = show_ongoing_call_ui;
-
-  prv_unfold_icon_resource(TIMELINE_RESOURCE_INCOMING_PHONE_CALL);
+  s_phone_ui_data->state = PhoneScreenRinging;
 
   bool can_reply = false;
   if (caller) {
-    prv_display_caller_info(caller);
+    prv_set_caller(caller);
 
     // Check if we support sms reply
     can_reply = prv_load_sms_reply_action(caller->number, source);
@@ -1185,6 +970,8 @@ void phone_ui_handle_incoming_call(PebblePhoneCaller *caller, bool show_ongoing_
     actions |= PhoneCallActions_Reply;
   }
   prv_action_bar_setup(actions);
+  prv_arm_guard();
+  prv_show_hint();
 
   prv_start_ringing();
 }
@@ -1197,12 +984,10 @@ void phone_ui_handle_outgoing_call(PebblePhoneCaller *caller) {
   }
 
   prv_phone_ui_init();
-
-  // There is no small outgoing call icon
-  prv_unfold_icon_resource(TIMELINE_RESOURCE_INCOMING_PHONE_CALL);
+  s_phone_ui_data->state = PhoneScreenCalling;
 
   if (caller) {
-    prv_display_caller_info(caller);
+    prv_set_caller(caller);
   }
 
   prv_action_bar_setup(PhoneCallActions_None);
@@ -1216,10 +1001,10 @@ void phone_ui_handle_missed_call(void) {
   }
 
   prv_stop_ringing();
-
-  prv_set_icon_resource(TIMELINE_RESOURCE_DISMISSED_PHONE_CALL);
-
+  prv_clear_note();
+  s_phone_ui_data->show_hint = false;
   prv_action_bar_setup(PhoneCallActions_None);
+  prv_set_state(PhoneScreenMissed);
 
   prv_window_pop_with_delay(MISSED_CALL_DELAY_MS);
 }
@@ -1231,20 +1016,17 @@ void phone_ui_handle_call_start(bool can_decline) {
   }
 
   prv_stop_ringing();
+  prv_clear_note();
 
-#if PBL_RECT
-  prv_set_icon_resource(TIMELINE_RESOURCE_DURING_PHONE_CALL);
-#else
-  // action bar requires right-aligned icon, otherwise centered icon
-  prv_set_icon_resource((can_decline) ? TIMELINE_RESOURCE_DURING_PHONE_CALL
-                                      : TIMELINE_RESOURCE_DURING_PHONE_CALL_CENTERED);
-#endif
-
-  prv_set_window_color(ACCEPT_COLOR, false);
-
+  const bool already_on_call = (s_phone_ui_data->state == PhoneScreenOnCall);
   prv_action_bar_setup(can_decline ? PhoneCallActions_Decline : PhoneCallActions_None);
-
   prv_start_call_duration_timer();
+  prv_set_state(PhoneScreenOnCall);
+  if (!already_on_call) {
+    // Answered on the phone: the screen just changed under the user's thumb.
+    prv_arm_guard();
+    prv_show_hint();
+  }
   prv_set_answer_window();
 }
 
@@ -1256,23 +1038,20 @@ void phone_ui_handle_call_end(bool call_accepted, bool disconnected) {
 
   prv_stop_ringing();
 
+  const bool was_on_call = (s_phone_ui_data->state == PhoneScreenOnCall);
   prv_stop_call_duration_timer();
-
-  // This must be called before prv_set_status_text, otherwise the text will not be centered
+  prv_clear_note();
+  s_phone_ui_data->show_hint = false;
   prv_action_bar_setup(PhoneCallActions_None);
 
-  if (call_accepted) {
-    prv_set_icon_resource(TIMELINE_RESOURCE_DURING_PHONE_CALL);
-    prv_set_window_color(ACCEPT_COLOR, true);
-    prv_set_status_text(ENDED);
+  if (was_on_call) {
+    prv_set_state(PhoneScreenEnded);
+  } else if (call_accepted) {
+    prv_set_state(PhoneScreenAccepted);
+  } else if (disconnected) {
+    prv_set_state(PhoneScreenDisconnected);
   } else {
-    prv_set_icon_resource(TIMELINE_RESOURCE_DISMISSED_PHONE_CALL);
-    prv_set_window_color(DECLINE_COLOR, true);
-    if (disconnected) {
-      prv_set_status_text(DISCONNECTED);
-    } else {
-      prv_set_status_text(DECLINED);
-    }
+    prv_set_state(PhoneScreenDeclined);
   }
 
   prv_window_pop_with_delay(CALL_END_DELAY_MS);
@@ -1289,6 +1068,6 @@ void phone_ui_handle_caller_id(PebblePhoneCaller *caller) {
   }
 
   if (caller) {
-    prv_display_caller_info(caller);
+    prv_set_caller(caller);
   }
 }

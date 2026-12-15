@@ -262,3 +262,85 @@ void test_phone_formatting__phone_number_std_germany(void) {
 
   cl_assert_equal_s(dest, "030 90 26 0");
 }
+
+void test_phone_formatting__split_name_only(void) {
+  char name[NAME_LENGTH];
+  char company[NAME_LENGTH];
+  phone_format_caller_split("Pat Kowalski", name, NAME_LENGTH, company, NAME_LENGTH);
+
+  cl_assert_equal_s(name, "Pat Kowalski");
+  cl_assert_equal_s(company, "");
+}
+
+void test_phone_formatting__split_company(void) {
+  char name[64];
+  char company[64];
+  phone_format_caller_split("Christopher Montgomery-Alvarez, Montgomery Custom Homes", name,
+                            sizeof(name), company, sizeof(company));
+
+  cl_assert_equal_s(name, "Christopher Montgomery-Alvarez");
+  cl_assert_equal_s(company, "Montgomery Custom Homes");
+}
+
+void test_phone_formatting__split_trailing_number(void) {
+  char name[NAME_LENGTH];
+  char company[NAME_LENGTH];
+  phone_format_caller_split("Pat Kowalski, ICC - (219) 555-0148", name, NAME_LENGTH, company,
+                            NAME_LENGTH);
+
+  cl_assert_equal_s(name, "Pat Kowalski");
+  cl_assert_equal_s(company, "ICC");
+}
+
+void test_phone_formatting__split_keeps_short_digits(void) {
+  char name[NAME_LENGTH];
+  char company[NAME_LENGTH];
+  phone_format_caller_split("Lot 12 Crew", name, NAME_LENGTH, company, NAME_LENGTH);
+
+  cl_assert_equal_s(name, "Lot 12 Crew");
+}
+
+void test_phone_formatting__split_bare_number(void) {
+  char name[NAME_LENGTH];
+  char company[NAME_LENGTH];
+  phone_format_caller_split("+12195550148", name, NAME_LENGTH, company, NAME_LENGTH);
+  cl_assert_equal_s(name, "(219) 555-0148");
+  cl_assert_equal_s(company, "");
+
+  phone_format_caller_split("219.555.0148", name, NAME_LENGTH, company, NAME_LENGTH);
+  cl_assert_equal_s(name, "(219) 555-0148");
+
+  phone_format_caller_split("+49 30 90260", name, NAME_LENGTH, company, NAME_LENGTH);
+  cl_assert_equal_s(name, "+49 30 90260");
+}
+
+void test_phone_formatting__split_non_ascii_name(void) {
+  char name[NAME_LENGTH];
+  char company[NAME_LENGTH];
+  phone_format_caller_split(E_ACUTE "lise", name, NAME_LENGTH, company, NAME_LENGTH);
+
+  cl_assert_equal_s(name, E_ACUTE "lise");
+}
+
+void test_phone_formatting__split_small_buffers(void) {
+  char name[8];
+  char company[4];
+  phone_format_caller_split("Katharine, Pebble", name, sizeof(name), company, sizeof(company));
+
+  cl_assert_equal_s(name, "Kathari");
+  cl_assert_equal_s(company, "");
+}
+
+void test_phone_formatting__duration(void) {
+  char text[16];
+  phone_format_call_duration(0, text, sizeof(text));
+  cl_assert_equal_s(text, "0:00");
+  phone_format_call_duration(-5, text, sizeof(text));
+  cl_assert_equal_s(text, "0:00");
+  phone_format_call_duration(83, text, sizeof(text));
+  cl_assert_equal_s(text, "1:23");
+  phone_format_call_duration(3599, text, sizeof(text));
+  cl_assert_equal_s(text, "59:59");
+  phone_format_call_duration(3723, text, sizeof(text));
+  cl_assert_equal_s(text, "1:02:03");
+}

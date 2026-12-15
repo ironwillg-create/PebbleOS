@@ -93,7 +93,19 @@ void test_phone_pp__incoming(void) {
 
 void test_phone_pp__incoming_long_name(void) {
   static const char name[] = "Bartholomew Alexander Fitzgerald-Worthington";
-  uint8_t pp_msg[64] = {0x04, 0x1a, 0xd4, 0x77, 0x08, 0x01, 0x00, sizeof(name)};
+  uint8_t pp_msg[128] = {0x04, 0x1a, 0xd4, 0x77, 0x08, 0x01, 0x00, sizeof(name)};
+  const size_t header_length = 8;
+  memcpy(&pp_msg[header_length], name, sizeof(name));
+  phone_protocol_msg_callback(s_session, pp_msg, header_length + sizeof(name));
+  fake_sys_work_callbacks_invoke_pending();
+  prv_assert_last_event(PhoneEventType_Incoming, true /* check_cookie */,
+                        true /* check_name_number */, name, "");
+}
+
+void test_phone_pp__incoming_name_and_company(void) {
+  static const char name[] =
+      "Christopher Montgomery-Alvarez, Montgomery Custom Homes of Northwest Indiana LLC";
+  uint8_t pp_msg[128] = {0x04, 0x1a, 0xd4, 0x77, 0x08, 0x01, 0x00, sizeof(name)};
   const size_t header_length = 8;
   memcpy(&pp_msg[header_length], name, sizeof(name));
   phone_protocol_msg_callback(s_session, pp_msg, header_length + sizeof(name));

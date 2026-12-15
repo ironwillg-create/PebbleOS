@@ -80,6 +80,95 @@ void phone_format_caller_name(const char *full_name, char *destination, size_t l
   destination[pos] = '\0';
 }
 
+static bool prv_has_letters(const char *text) {
+  for (; *text != '\0'; text++) {
+    const unsigned char c = *text;
+    // Anything outside ASCII is part of a name in some script.
+    if (isalpha(c) || (c >= 0x80)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool prv_is_number_punctuation(char c) {
+  return (c == ' ') || (c == '(') || (c == ')') || (c == '-') || (c == '+') || (c == '.');
+}
+
+// A North American number reads best grouped: +12195550148 -> (219) 555-0148.
+static void prv_group_number(const char *number, char *destination, size_t length) {
+  char digits[16];
+  size_t count = 0;
+  for (const char *c = number; (*c != '\0') && (count < sizeof(digits) - 1); c++) {
+    if (isdigit((unsigned char)*c)) {
+      digits[count++] = *c;
+    }
+  }
+  digits[count] = '\0';
+  const char *national = digits;
+  if ((count == 11) && (digits[0] == '1')) {
+    national++;
+    count--;
+  }
+  if (count == 10) {
+    snprintf(destination, length, "(%.3s) %.3s-%.4s", national, national + 3, national + 6);
+  } else {
+    snprintf(destination, length, "%s", number);
+  }
+}
+
+// "Name, Company" -> "Name" / "Company". A number after the name is dropped,
+// the name already says who it is.
+void phone_format_caller_split(const char *caller, char *name, size_t name_length, char *company,
+                               size_t company_length) {
+  if (company_length > 0) {
+    company[0] = '\0';
+  }
+  if (name_length == 0) {
+    return;
+  }
+  if (!prv_has_letters(caller)) {
+    prv_group_number(caller, name, name_length);
+    return;
+  }
+  snprintf(name, name_length, "%s", caller);
+
+  size_t end = strlen(name);
+  int digits = 0;
+  while ((end > 0) &&
+         (isdigit((unsigned char)name[end - 1]) || prv_is_number_punctuation(name[end - 1]))) {
+    digits += isdigit((unsigned char)name[end - 1]) ? 1 : 0;
+    end--;
+  }
+  if ((digits >= 7) && (end > 0)) {
+    while ((end > 0) &&
+           ((name[end - 1] == ' ') || (name[end - 1] == ',') || (name[end - 1] == '-'))) {
+      end--;
+    }
+    name[end] = '\0';
+  }
+
+  char *comma = strstr(name, ", ");
+  if (comma) {
+    if (company_length > 0) {
+      snprintf(company, company_length, "%s", comma + 2);
+    }
+    *comma = '\0';
+  }
+}
+
+void phone_format_call_duration(int seconds, char *destination, size_t length) {
+  if (seconds < 0) {
+    seconds = 0;
+  }
+  if (seconds >= 3600) {
+    snprintf(destination, length, "%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60,
+             seconds % 60);
+  } else {
+    snprintf(destination, length, "%d:%02d", seconds / 60, seconds % 60);
+  }
+}
+
 // based on https://en.wikipedia.org/wiki/National_conventions_for_writing_telephone_numbers
 void phone_format_phone_number(const char *phone_number, char *formatted_phone_number,
                                size_t length) {

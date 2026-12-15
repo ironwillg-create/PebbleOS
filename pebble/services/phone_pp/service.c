@@ -17,7 +17,8 @@
 PBL_LOG_MODULE_DEFINE(service_phone_pp, CONFIG_SERVICE_PHONE_PP_LOG_LEVEL);
 
 #define CALLER_NUMBER_BUFFER_LENGTH 32
-#define CALLER_NAME_BUFFER_LENGTH   64
+// A name and a company, whole.
+#define CALLER_NAME_BUFFER_LENGTH 128
 
 static bool s_get_phone_state_enabled;
 
