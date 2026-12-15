@@ -81,10 +81,10 @@
 #define NOTE_BUFFER_LENGTH  40
 #define STATE_BUFFER_LENGTH 32
 
-// The RTS Console watchapp, which shows the call with its audio controls.
+// The Calls watchapp (split out of RTS Console 2026-12-15): audio controls and quick replies.
 #define RTS_CONSOLE_UUID                                                                       \
-  UuidMake(0x19, 0xa1, 0x2f, 0x56, 0x2a, 0x20, 0x49, 0x17, 0x9b, 0xbd, 0xa8, 0x63, 0x8f, 0x01, \
-           0x18, 0x09)
+  UuidMake(0x08, 0xe5, 0xd6, 0xad, 0x3a, 0xd4, 0x47, 0x4e, 0xad, 0x2a, 0x6f, 0x22, 0x14, 0xe6, \
+           0x14, 0x7a)
 
 typedef enum {
   PhoneCallActions_None = 0,
@@ -348,7 +348,7 @@ static const char *prv_status_text(GColor *background, GColor *foreground) {
     return s_phone_ui_data->note;
   }
   if (s_phone_ui_data->show_hint) {
-    return pbl_i18n_get("Hold middle: RTS Console", s_phone_ui_data);
+    return pbl_i18n_get("Hold middle: Calls", s_phone_ui_data);
   }
   return "";
 }
@@ -654,7 +654,7 @@ static void prv_open_rts_console_handler(ClickRecognizerRef recognizer, void *un
   const Uuid uuid = RTS_CONSOLE_UUID;
   const AppInstallId id = app_install_get_id_for_uuid(&uuid);
   if (id == INSTALL_ID_INVALID) {
-    prv_set_note(pbl_i18n_get("RTS Console is not installed", s_phone_ui_data), PhoneNoteError,
+    prv_set_note(pbl_i18n_get("The Calls app is not installed", s_phone_ui_data), PhoneNoteError,
                  NOTE_MS);
     return;
   }
