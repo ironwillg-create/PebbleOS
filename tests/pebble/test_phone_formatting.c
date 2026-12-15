@@ -130,6 +130,59 @@ void test_phone_formatting__overflowing_multibyte_initial(void) {
   cl_assert_equal_m(dest + buffer_length, GUARD_REFERENCE, NAME_LENGTH - buffer_length);
 }
 
+void test_phone_formatting__full_name(void) {
+  char dest[NAME_LENGTH];
+
+  cl_assert(phone_format_caller_name_full("Katharine Claire Berry", dest, NAME_LENGTH));
+  cl_assert_equal_s(dest, "Katharine Claire Berry");
+}
+
+void test_phone_formatting__full_name_spaces(void) {
+  char dest[NAME_LENGTH];
+
+  cl_assert(phone_format_caller_name_full("  Katharine   Berry  ", dest, NAME_LENGTH));
+  cl_assert_equal_s(dest, "Katharine Berry");
+
+  cl_assert(phone_format_caller_name_full("   ", dest, NAME_LENGTH));
+  cl_assert_equal_s(dest, "");
+}
+
+void test_phone_formatting__full_name_multibyte(void) {
+  char dest[NAME_LENGTH];
+
+  cl_assert(phone_format_caller_name_full("Donut " E_ACUTE "clair", dest, NAME_LENGTH));
+  cl_assert_equal_s(dest, "Donut " E_ACUTE "clair");
+}
+
+void test_phone_formatting__full_name_exact_fit(void) {
+  const size_t buffer_length = 16;
+  char dest[NAME_LENGTH];
+  memset(dest, GUARD_CHAR, NAME_LENGTH);
+
+  // 15 bytes and a null, the trailing space does not count.
+  cl_assert(phone_format_caller_name_full("Katharine Berry ", dest, buffer_length));
+  cl_assert_equal_s(dest, "Katharine Berry");
+  cl_assert_equal_m(dest + buffer_length, GUARD_REFERENCE, NAME_LENGTH - buffer_length);
+}
+
+void test_phone_formatting__full_name_overflowing(void) {
+  const size_t buffer_length = 15;
+  char dest[NAME_LENGTH];
+  memset(dest, GUARD_CHAR, NAME_LENGTH);
+
+  cl_assert(!phone_format_caller_name_full("Katharine Berry", dest, buffer_length));
+  cl_assert_equal_s(dest, "");
+  cl_assert_equal_m(dest + buffer_length, GUARD_REFERENCE, NAME_LENGTH - buffer_length);
+}
+
+void test_phone_formatting__full_name_empty_buffer(void) {
+  char dest[NAME_LENGTH];
+  memset(dest, GUARD_CHAR, NAME_LENGTH);
+
+  cl_assert(!phone_format_caller_name_full("Katharine", dest, 0));
+  cl_assert_equal_m(dest, GUARD_REFERENCE, NAME_LENGTH);
+}
+
 void test_phone_formatting__phone_number_intl_std(void) {
   char test_number[] = "+55 408-555-1212";
   int dest_len = sizeof(test_number) + 1;
