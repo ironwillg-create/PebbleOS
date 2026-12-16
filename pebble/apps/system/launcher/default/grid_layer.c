@@ -49,7 +49,7 @@ static uint16_t prv_count(const LauncherGridLayer *grid) {
 }
 
 static uint16_t prv_num_pages(const LauncherGridLayer *grid) {
-  return MAX(1, DIVIDE_CEIL(prv_count(grid), LAUNCHER_GRID_LAYER_CELLS_PER_PAGE));
+  return PBL_MAX(1, PBL_DIV_ROUND_UP(prv_count(grid), LAUNCHER_GRID_LAYER_CELLS_PER_PAGE));
 }
 
 static uint16_t prv_page_of(uint16_t index) {
@@ -80,7 +80,7 @@ static GRect prv_cell_rect(const LauncherGridLayer *grid, uint16_t slot) {
 // Icons
 
 static void prv_unload_icons(LauncherGridLayer *grid) {
-  for (unsigned i = 0; i < ARRAY_LENGTH(grid->icons); i++) {
+  for (unsigned i = 0; i < PBL_ARRAY_SIZE(grid->icons); i++) {
     if (grid->icons[i] && (grid->icons[i] != grid->fallback_icon)) {
       kino_reel_destroy(grid->icons[i]);
     }
@@ -209,7 +209,7 @@ static bool prv_node_has_permanent_subtitle(const AppMenuNode *node) {
     {0x18, 0xe4, 0x43, 0xce, 0x38, 0xfd, 0x47, 0xc8, 0x84, 0xd5, 0x6d, 0x0c, 0x77, 0x5f, 0xbe,
      0x55},
   };
-  for (unsigned int i = 0; i < ARRAY_LENGTH(s_permanent_subtitle_apps); i++) {
+  for (unsigned int i = 0; i < PBL_ARRAY_SIZE(s_permanent_subtitle_apps); i++) {
     if (uuid_equal(&s_permanent_subtitle_apps[i], &node->uuid)) {
       return true;
     }
@@ -348,7 +348,7 @@ static void prv_update_proc(Layer *layer, GContext *ctx) {
 
 static void prv_set_selection(LauncherGridLayer *grid, uint16_t index) {
   const uint16_t count = prv_count(grid);
-  grid->selected_index = (count == 0) ? 0 : MIN(index, (uint16_t)(count - 1));
+  grid->selected_index = (count == 0) ? 0 : PBL_MIN(index, (uint16_t)(count - 1));
   layer_mark_dirty(&grid->layer);
 }
 
